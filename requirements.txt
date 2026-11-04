@@ -1,0 +1,14 @@
+langgraph
+langchain
+langchain-google-genai
+pydantic
+xgboost
+optuna
+mlflow
+duckdb
+gradio
+langfuse
+holidays
+plotly
+openpyxl
+pyarrow
