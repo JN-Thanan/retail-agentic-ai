@@ -1,0 +1,127 @@
+# ---------------------------------------------------------------------------
+# Central configuration for the Agentic AI Support Assistant for Retail.
+# Every tunable number lives here, so the report can list its parameters from
+# one place and experiments change config, not code.
+# All paths are relative to the project root.
+# ---------------------------------------------------------------------------
+
+project:
+  name: Agentic AI Support Assistant for Retail
+  seed: 42                                  # one seed for every random step (reproducibility)
+  currency: GBP
+
+paths:
+  raw_dir: data/raw
+  simulated_dir: data/simulated
+  processed_dir: data/processed
+  models_dir: models
+  mlruns_dir: mlruns
+  duckdb_file: data/processed/retail.duckdb
+  llm_cache: data/processed/llm_cache.json
+  decision_log: data/processed/decisions.jsonl
+
+data:
+  uci_url: https://archive.ics.uci.edu/static/public/502/online+retail+ii.zip
+  raw_parquet: online_retail_ii.parquet     # created by 00_setup.ipynb (Part 5)
+  top_n_products: 50                        # scope: 50 best-selling, regularly sold products
+  min_weeks_active: 0.6                     # a product must sell in 60% of weeks to qualify
+  # Real product codes are 5 digits plus an optional letter suffix (e.g. 85123A).
+  # Postage, fees, adjustments and test codes do not match and are removed.
+  product_code_pattern: '^\d{5}[A-Z]{0,2}$'
+  # A single order line is a bulk outlier if it is above BOTH this per-product
+  # quantile AND this multiple of the product's median line quantity.
+  outlier_quantile: 0.999
+  outlier_median_multiple: 10
+
+simulation:
+  # Products and suppliers (generated from each product's real demand and price)
+  n_suppliers: 6
+  unit_cost_ratio: [0.45, 0.65]             # supplier cost as a share of selling price
+  lead_time_days: [3, 14]
+  supplier_reliability: [0.85, 0.99]        # share of orders delivered on time
+  delivery_fee_gbp: [25, 60]                # charged once per supplier per order
+  case_pack_sizes: [6, 12, 24, 48]          # orders are placed in whole cases
+  # Inventory snapshot at the planning date
+  stock_cover_weeks: [0.3, 5.0]             # on hand = recent weekly demand x U(low, high)
+  on_order_probability: 0.2                 # share of products with an open purchase order
+  # Workforce
+  n_staff: 12
+  roles:                                    # role: [share of staff, multiple of base wage]
+    warehouse_operative: [0.5, 1.00]
+    customer_service: [0.33, 1.05]
+    supervisor: [0.17, 1.25]
+  base_hourly_wage_gbp: 12.71               # UK National Living Wage from April 2026 - verify on GOV.UK
+  full_time_hours: 37.5
+  part_time_hours: [16, 25]
+  full_time_share: 0.5
+  contracted_hours_full_time: 30            # guaranteed hours (paid even if not needed)
+  overtime_multiplier: 1.5
+  max_overtime_hours: 8
+  agency_hourly_rate_gbp: 18.50             # temporary staff when the team is short
+  max_agency_hours: 80
+  # Operating expenses (monthly, GBP)
+  expenses_monthly:
+    rent: 4500
+    utilities: 650
+    marketing: 900
+    insurance: 250
+    software_and_fees: 240
+  variable_cost_rate: 0.03                  # packaging and payment fees, share of revenue
+
+forecasting:
+  backend: xgboost                          # xgboost | sklearn (used automatically if xgboost is missing)
+  objective: tweedie                        # suits count data with many low weeks and sharp peaks
+  split: {train: 0.70, validation: 0.15, test: 0.15}   # chronological, by week
+  feature_sets:
+    v1_basic: [lag_1, lag_2, lag_3, lag_4, roll_mean_4, roll_std_4,
+               week_of_year, month, sku]
+    v2_enhanced: [lag_1, lag_2, lag_3, lag_4, lag_52, roll_mean_4, roll_mean_12,
+                  roll_std_4, trend_ratio, week_of_year, month, holiday_count,
+                  weeks_to_christmas, price_lag_1, sku]
+  params:
+    n_estimators: 800
+    learning_rate: 0.05
+    max_depth: 6
+    subsample: 0.8
+    colsample_bytree: 0.8
+    min_child_weight: 3
+  early_stopping_rounds: 50
+  optuna_trials: 20
+  interval_z: 1.645                         # 90% prediction interval
+  promote_min_improvement: 0.01             # challenger must cut test WAPE by at least 1 point
+
+agents:
+  llm:
+    provider: auto                          # auto | gemini | anthropic | openai | offline
+    models:
+      gemini: gemini-2.5-flash              # check the current name in Google AI Studio
+      anthropic: claude-haiku-5-5
+      openai: gpt-5-mini
+    temperature: 0
+    max_retries: 2
+    use_cache: true                         # replay identical calls (repeatable live demos)
+    narrate_revisions: false                # true = LLM also writes revision-round messages (more API calls)
+  orchestrator:
+    max_rounds: 3                           # negotiation cap: propose -> challenge -> revise
+    forecast_buffer_weeks: 2                # forecast beyond the horizon to cover supplier lead times
+  sales:
+    trend_window_weeks: 4
+    overstock_cover_weeks: 6                # promote products with more cover than this
+    max_promotions: 3
+    max_promotions_push: 5                  # when the owner asks for promotions
+    promotion_discount: 0.15
+    promotion_uplift: 0.30                  # assumed extra demand on promoted products
+    promotion_fee_gbp: 75                   # marketing spend per promoted product per week
+  inventory:
+    service_z: 1.645                        # safety stock covers ~95% of demand variation
+  workforce:
+    base_hours_per_week: 60                 # admin, opening and customer service
+    units_per_staff_hour: auto              # auto = calibrated from the data (see simulators.py)
+    supervisor_hours_min: 40                # supervisor cover required every week
+    service_buffer: 0.10                    # extra hours for service quality (discretionary)
+  finance:
+    budget_headroom: 1.10                   # suggested budget = typical spend x 1.10
+
+ui:
+  share: true                               # Gradio public link (needed inside Colab)
+  server_port: null                         # null = first free port from 7860

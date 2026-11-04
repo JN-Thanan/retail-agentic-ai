@@ -1,0 +1,20 @@
+# Tool settings only - dependencies are installed from requirements.txt.
+[project]
+name = "retail-agentic-ai"
+version = "1.0.0"
+description = "Agentic AI decision-support assistant for a small retailer (CN7050 coursework)"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
