@@ -116,8 +116,8 @@ The setup guide (GitHub repo, Drive, secrets, dataset in `data/raw/`) must be fi
    overwrites the new file.
 2. **Choose the LLM.** The default `provider: auto` uses Gemini when `GOOGLE_API_KEY` is in
    Colab Secrets, Claude when `ANTHROPIC_API_KEY` is, and offline mode otherwise. To force one,
-   add a secret `LLM_PROVIDER` (`gemini`, `anthropic` or `offline`). To change the model, add
-   `LLM_MODEL` with the current name from Google AI Studio.
+   add a secret `LLM_PROVIDER` (`gemini`, `anthropic` or `offline`). Gemini uses Google's `gemini-flash-latest`
+   alias, so a retired model never breaks the project; to pin one version, add `LLM_MODEL`.
 3. **Run the notebooks in order**, top to bottom, each in a fresh session:
 
    | Notebook | Takes | Produces |
@@ -170,7 +170,7 @@ Change values there, not in the code.
 | `FileNotFoundError ... run 01_data.ipynb` | Run notebook 01 (or `python -m src.pipeline prepare`) |
 | `No model registered yet` | Run notebook 02 |
 | Agent messages look templated | No API key found, or the API failed (see `ctx.llm.stats()["fallbacks"]` and the log warnings) |
-| Gemini `404 model not found` | Set the `LLM_MODEL` secret to a current model name from AI Studio |
+| Gemini `404 model not found` | Delete the `LLM_MODEL` secret so the `gemini-flash-latest` alias is used |
 | `429` / quota errors | Free-tier limit; wait a minute. Repeat runs are served from the LLM cache |
 | Graph image missing | `draw_mermaid_png` needs internet; the Mermaid text is printed instead |
 | Gradio port in use | Run `demo.close()` before relaunching, or restart the session |

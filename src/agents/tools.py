@@ -6,6 +6,7 @@ evidence cards show exactly what an agent looked at.
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -91,14 +92,35 @@ class RetailTools:
                 "variable_cost_rate": config.settings()["simulation"]["variable_cost_rate"]}
 
     def suggest_budget(self, forecast: pd.DataFrame, horizon_weeks: int) -> float:
-        """Typical spend for the horizon: restocking forecast demand + required labour."""
-        f = forecast[forecast["step"] <= horizon_weeks].merge(self.store["products"], on="sku")
-        purchases = float((f["forecast"] * f["unit_cost"]).sum())
+        """A realistic budget for the horizon, priced with the same rules the agents use.
+
+        Stock: restock each product to the Inventory agent's order-up-to level (demand over
+        horizon + supplier lead time, plus safety stock, in whole cases, plus delivery fees).
+        Staff: the hours the forecast requires (never below contracted hours).
+        Both are then multiplied by the finance headroom (10% by default).
+        """
+        cfg = config.settings()["agents"]
+        need_weeks = horizon_weeks + cfg["orchestrator"]["forecast_buffer_weeks"]
+        if forecast["step"].max() < need_weeks:  # lead times need weeks beyond the horizon
+            forecast = self.demand_forecast(need_weeks)
+        z = cfg["inventory"]["service_z"]
+        purchases, fees = 0.0, {}
+        for item in self.stock_levels().itertuples():
+            lead_weeks = math.ceil(item.lead_time_days / 7)
+            f = forecast[(forecast["sku"] == item.sku) & (forecast["step"] <= horizon_weeks + lead_weeks)]
+            need = f["forecast"].sum() + z * math.sqrt((f["std"] ** 2).sum()) - (item.on_hand + item.on_order)
+            if need > 0:
+                purchases += math.ceil(need / item.case_pack) * item.case_pack * item.unit_cost
+                fees[item.supplier_id] = item.delivery_fee_gbp
+        purchases += sum(fees.values())
+
         wp = self.workload_parameters()
-        hours = wp["base_hours_per_week"] * horizon_weeks + f["forecast"].sum() / wp["units_per_staff_hour"]
-        labour = hours * float(self.store["staff"]["hourly_wage_gbp"].mean())
-        headroom = config.settings()["agents"]["finance"]["budget_headroom"]
-        return round((purchases + labour) * headroom, -2)
+        units = float(forecast.loc[forecast["step"] <= horizon_weeks, "forecast"].sum())
+        hours = wp["base_hours_per_week"] * horizon_weeks + units / wp["units_per_staff_hour"]
+        staff = self.store["staff"]
+        contracted = float(staff.loc[staff["available"], "contracted_hours"].sum()) * horizon_weeks
+        labour = max(hours, contracted) * float(staff["hourly_wage_gbp"].mean())
+        return round((purchases + labour) * cfg["finance"]["budget_headroom"], -2)
 
 
 class ToolSession:

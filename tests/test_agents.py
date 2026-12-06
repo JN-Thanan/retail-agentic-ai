@@ -88,3 +88,11 @@ def test_state_is_plain_json(ctx, budget):
     state = run_until_approval(ctx, {"goal": "Christmas rush with promotions", "budget_gbp": budget,
                                      "horizon_weeks": 2})
     json.dumps(state)  # raises TypeError on numpy/pandas objects
+
+
+def test_suggested_budget_covers_the_essential_plan(ctx, budget):
+    """The default budget must be feasible: at least the essentials the agents cannot drop."""
+    state = run_until_approval(ctx, {"goal": "Plan next week", "budget_gbp": budget, "horizon_weeks": 1})
+    essentials = sum(state["proposals"][k]["essential_cost_gbp"] for k in ("sales", "inventory", "workforce"))
+    assert budget >= essentials
+    assert state["recommendation"]["budget_ok"]

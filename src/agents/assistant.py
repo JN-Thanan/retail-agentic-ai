@@ -83,7 +83,12 @@ def ask(question: str, tools: RetailTools, llm: LLMClient, plan: dict | None = N
     messages = [SystemMessage(SYSTEM.format(plan=plan_text)), HumanMessage(question)]
     calls = []
     for _ in range(max_steps):
-        reply = model.invoke(messages)
+        try:
+            reply = model.invoke(messages)
+        except Exception as exc:  # retired model, quota, network...
+            return {"answer": f"The assistant could not reach the LLM ({type(exc).__name__}: "
+                              f"{str(exc)[:200]}). Check the model name and API key.",
+                    "tool_calls": calls}
         messages.append(reply)
         if not getattr(reply, "tool_calls", None):
             from src.llm import _text_of

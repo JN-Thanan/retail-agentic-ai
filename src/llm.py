@@ -57,7 +57,12 @@ def build_chat_model(provider: str, model: str | None = None) -> Any:
     if provider == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        return ChatGoogleGenerativeAI(model=model, **common)
+        # Current Gemini models reject sampling parameters such as temperature, so none is
+        # sent; repeatable demos come from the LLM cache instead.
+        try:
+            return ChatGoogleGenerativeAI(model=model, max_retries=common["max_retries"], temperature=None)
+        except Exception:  # older langchain-google-genai versions require a number here
+            return ChatGoogleGenerativeAI(model=model, max_retries=common["max_retries"])
     if provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
 
@@ -211,8 +216,7 @@ def rest_call_example(prompt: str, provider: str | None = None) -> dict[str, Any
         model = config.get_secret("LLM_MODEL") or llm_cfg["models"]["gemini"]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         headers = {"Content-Type": "application/json", "x-goog-api-key": os.environ["GOOGLE_API_KEY"]}
-        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0}}
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
     elif provider == "anthropic":
         model = config.get_secret("LLM_MODEL") or llm_cfg["models"]["anthropic"]
         url = "https://api.anthropic.com/v1/messages"

@@ -32,3 +32,23 @@ def test_auto_provider_without_keys_is_offline(monkeypatch):
     for key in ("GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_PROVIDER"):
         monkeypatch.delenv(key, raising=False)
     assert resolve_provider("auto") == "offline"
+
+
+def test_gemini_model_is_built_without_temperature(monkeypatch):
+    """Current Gemini models reject temperature: build_chat_model must not send one."""
+    import sys
+    import types
+
+    from src.llm import build_chat_model
+
+    captured = {}
+
+    class FakeGemini:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setitem(sys.modules, "langchain_google_genai",
+                        types.SimpleNamespace(ChatGoogleGenerativeAI=FakeGemini))
+    build_chat_model("gemini")
+    assert captured.get("temperature") is None
+    assert captured["model"]
