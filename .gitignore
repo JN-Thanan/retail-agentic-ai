@@ -25,3 +25,11 @@ mlruns/
 .DS_Store
 .vscode/
 .idea/
+
+# project
+data/raw/*
+data/processed/*
+models/*
+mlruns/
+!**/.gitkeep
+.ipynb_checkpoints/
