@@ -59,7 +59,9 @@ retail-agentic-ai/
 │   ├── llm.py                  LLM client: providers, fallbacks, cache, call log, REST example
 │   ├── context.py              wires data + model + LLM + agents + graph together
 │   ├── pipeline.py             command-line entry points (prepare, train, plan, evaluate, app)
-│   ├── evaluation.py           10-scenario system evaluation
+│   ├── evaluation.py           10-scenario system evaluation + before/after comparison
+│   ├── memory.py               decision memory: learns the owner's preferences from past decisions
+│   ├── optimizer.py            optimality-gap benchmark (best stock plan for the same spend)
 │   ├── visuals.py              charts for notebooks and the admin tab
 │   ├── utils.py                logging, timing, file IO, evidence cards
 │   ├── data/
@@ -155,6 +157,30 @@ Add `--provider offline` to any command to run without an API key.
 | System | Response time, LLM calls, tokens, cache hits, fallbacks | `03_agents`, `ctx.llm.stats()` |
 | System | Service level and lost sales (demand that stock or staff cannot serve) | finance metrics |
 | System | Consistency: same request twice gives the same plan | scenario summary |
+| System | Optimality gap, summary grounding rate, first-plan acceptance (memory) | `showcase.compare_evaluation()` |
+| Forecast | 90% band coverage (normal vs conformal), WAPE of volatile vs stable products | registry table |
+
+## Research-driven improvements
+
+Five upgrades adapted from two recent papers. Each has a switch under `improvements:` in
+`config/settings.yaml`; `false` restores the original behaviour.
+
+| Improvement | Source | Code |
+|---|---|---|
+| Decision memory: similar past owner decisions (K nearest, distance < tau) pre-apply learned preferences | Yoshizato et al. (2026) | `src/memory.py`, `orchestrator/nodes.py` |
+| Volatility flags: products with error above 2x the average or demand CV > 1 get more safety stock | Reyes & Rosati (2025) | `forecasting/model.py`, `agents/inventory.py` |
+| Conformal bands: forecast bands and safety stock from the model's own validation-error quantiles | split-conformal calibration | `forecasting/model.py`, `forecasting/train.py` |
+| Grounding check: every number in the LLM summary must match the plan, else the template is used | Reyes & Rosati (2025) | `agents/grounding.py` |
+| Optimality gap: agents' stock plan vs the MILP-optimal plan for the same spend | Yoshizato et al. (2026) | `src/optimizer.py` |
+
+Before/after: `showcase.compare_evaluation()` (or `evaluation.run_comparison(ctx)`) runs the same
+10 requests with the improvements off and on, plus a memory replay with a simulated owner. Retrain
+once (`02_forecasting`) so the band coverage and volatility metrics are recorded.
+
+References: Yoshizato, K., Shimizu, K., Higa, R. and Otsuka, T. (2026) *AI Agent Systems for Supply
+Chains: Structured Decision Prompts and Memory Retrieval*. arXiv:2602.05524. Reyes, D. and Rosati, P.
+(2025) *ARIMA Forecasting with LLM-Powered Multi-Agent Coordination for Omnichannel Retail KPIs*.
+IEEE ICICIS 2025. doi:10.1109/ICICIS66182.2025.11313215.
 
 ## Configuration
 

@@ -2,7 +2,9 @@
 
 Policy: periodic review, order-up-to level. For each product
     order-up-to = demand over (review period + lead time) + safety stock
-    safety stock = z x forecast std x sqrt(weeks covered)
+    safety stock = k x forecast std x sqrt(weeks covered)
+k is the fixed z (original), or the model's learned error quantile, higher for products
+flagged as volatile (improvements.conformal_intervals / volatility_flags in settings).
     order       = order-up-to - (on hand + on order), rounded up to whole cases
 """
 from __future__ import annotations
@@ -15,7 +17,7 @@ import pandas as pd
 from src import config
 from src.agents.base import BaseAgent, TurnContext
 from src.agents.schemas import Action, AgentProposal
-from src.agents.tools import ToolSession
+from src.agents.tools import ToolSession, safety_factor
 
 PRIORITY_RANK = {"essential": 0, "standard": 1, "discretionary": 2}
 
@@ -37,6 +39,11 @@ class InventoryAgent(BaseAgent):
         risks = [f"{r.sku} may sell out before delivery: {r.on_hand:.0f} on hand vs "
                  f"{r.lead_demand:.0f} demand during its {r.lead_time_days}-day lead time."
                  for r in critical.itertuples()]
+        volatile = lines[lines["volatile"]]
+        if len(volatile):
+            risks.append(f"{len(volatile)} product(s) are hard to forecast (large past errors or erratic demand): "
+                         f"{', '.join(volatile['sku'].head(6))}" + (" ..." if len(volatile) > 6 else "")
+                         + f" - extra safety stock (k = {volatile['safety_factor'].iat[0]:.2f}).")
         weak = orders[orders["reliability"] < 0.9]["supplier_id"].unique()
         risks += [f"Supplier {s} delivers on time only {stock.loc[stock['supplier_id'] == s, 'reliability'].iat[0]:.0%} of the time."
                   for s in weak]
@@ -48,12 +55,13 @@ class InventoryAgent(BaseAgent):
                      + [f"{r.sku}: need {r.target:.0f} units (forecast {r.demand_cover:.0f} + safety {r.safety:.0f}), "
                         f"have {r.position:.0f} -> order {r.qty:.0f} (£{r.cost:,.0f})" for r in top.itertuples()],
             risks=risks,
-            assumptions=[f"Safety stock at z = {z} (about 95% cycle service level).",
+            assumptions=[self._safety_note(lines, z),
                          "Open purchase orders arrive within their supplier lead time."],
             essential_cost_gbp=self._cost(orders[orders["priority"] == "essential"]),
             metrics={"order_lines": len(orders), "order_units": int(orders["qty"].sum()),
                      "critical_skus": critical["sku"].tolist(), "promo_stock_risk": promo_risk,
-                     "suppliers_used": int(orders["supplier_id"].nunique())},
+                     "suppliers_used": int(orders["supplier_id"].nunique()),
+                     "volatile_skus": volatile["sku"].tolist()},
         )
 
     def _order_lines(self, ctx: TurnContext, stock: pd.DataFrame, z: float) -> pd.DataFrame:
@@ -64,7 +72,9 @@ class InventoryAgent(BaseAgent):
             fs = f[f["sku"] == item.sku].sort_values("step")
             cover = fs[fs["step"] <= ctx.horizon + lead_weeks]
             demand_cover = cover["demand"].sum()
-            safety = z * math.sqrt((cover["std"] ** 2).sum())
+            factor = safety_factor(fs, z)
+            volatile = bool(fs["volatile"].iat[0]) if "volatile" in fs and len(fs) else False
+            safety = factor * math.sqrt((cover["std"] ** 2).sum())
             lead_demand = fs[fs["step"] <= lead_weeks]["demand"].sum()
             horizon_demand = fs[fs["step"] <= ctx.horizon]["demand"].sum()
             position = item.on_hand + item.on_order
@@ -79,10 +89,19 @@ class InventoryAgent(BaseAgent):
                          "lead_demand": lead_demand, "demand_cover": demand_cover, "safety": safety,
                          "target": target, "qty": qty, "case_pack": item.case_pack, "unit_cost": item.unit_cost,
                          "margin": item.sell_price - item.unit_cost, "delivery_fee": item.delivery_fee_gbp,
-                         "reliability": item.reliability, "critical": bool(critical), "priority": priority})
+                         "reliability": item.reliability, "critical": bool(critical), "priority": priority,
+                         "safety_factor": factor, "volatile": volatile})
         df = pd.DataFrame(rows)
         df["cost"] = df["qty"] * df["unit_cost"]
         return df
+
+    @staticmethod
+    def _safety_note(lines: pd.DataFrame, z: float) -> str:
+        factors = sorted(set(lines["safety_factor"].round(2)))
+        if factors == [round(z, 2)]:
+            return f"Safety stock at z = {z} (about 95% cycle service level)."
+        return ("Safety stock from the model's own past errors: k = "
+                + " / ".join(f"{f:.2f}" for f in factors) + " (95% of errors covered; 98% for volatile products).")
 
     @staticmethod
     def _cost(lines: pd.DataFrame) -> float:

@@ -17,6 +17,7 @@ def merge_dicts(left: dict | None, right: dict | None) -> dict:
 class PlanState(TypedDict, total=False):
     request: dict[str, Any]                 # UserRequest (Template 1)
     parsed: dict[str, Any]                  # ParsedGoal from the orchestrator LLM
+    memory: dict[str, Any]                  # decision memory: state vector, similar cases, applied preferences
     forecast: list[dict[str, Any]]          # ML forecast rows (sku, week, step, forecast, std, lower, upper)
     forecast_meta: dict[str, Any]           # model version, planning week, horizon
     demand_adjustments: dict[str, float]    # sku -> multiplier from Sales promotions

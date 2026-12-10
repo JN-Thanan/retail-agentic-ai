@@ -19,6 +19,7 @@ paths:
   duckdb_file: data/processed/retail.duckdb
   llm_cache: data/processed/llm_cache.json
   decision_log: data/processed/decisions.jsonl
+  decision_memory: data/processed/decision_memory.jsonl   # owner decisions the agents learn from
 
 data:
   uci_url: https://archive.ics.uci.edu/static/public/502/online+retail+ii.zip
@@ -121,6 +122,29 @@ agents:
     service_buffer: 0.10                    # extra hours for service quality (discretionary)
   finance:
     budget_headroom: 1.10                   # suggested budget = typical spend x 1.10
+
+improvements:                               # research-driven upgrades; false = original behaviour
+  conformal_intervals: true                 # error-quantile bands and safety stock (split-conformal)
+  volatility_flags: true                    # flag hard-to-forecast products (Reyes & Rosati, 2025)
+  decision_memory: true                     # retrieve similar past owner decisions (Yoshizato et al., 2026)
+  grounding_check: true                     # every number in the LLM summary must match the plan
+  optimality_gap: true                      # compare plans with the best stock allocation (evaluation)
+  conformal:
+    band: [0.05, 0.95]                      # error quantiles for the 90% forecast band
+    service_quantile: 0.95                  # safety stock covers 95% of past forecast errors
+    volatile_service_quantile: 0.98         # ...and 98% for volatile products
+  volatility:
+    error_multiple: 2.0                     # product WAPE above 2x the average product WAPE
+    cv_threshold: 1.0                       # or weekly-demand coefficient of variation above 1
+  memory:
+    k: 6                                    # nearest past decisions to retrieve (Paper 1 uses K=6)
+    max_distance: 1.0                       # similarity threshold tau (stricter than Paper 1's 2.0:
+                                            # one differing intent already counts as a different case)
+    min_votes: 1                            # similar revisions needed before a preference is applied
+    recall: true                            # false = record decisions but do not apply them (teaching pass)
+  grounding:
+    tolerance: 0.02                         # a number may differ by 2% from the plan (rounding, "£66k")
+    small_integer: 10                       # counts up to 10 ("3 promotions") are not checked
 
 ui:
   share: true                               # Gradio public link (needed inside Colab)

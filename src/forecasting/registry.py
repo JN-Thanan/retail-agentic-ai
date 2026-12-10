@@ -80,6 +80,8 @@ def table() -> pd.DataFrame:
             "feature_set": v["feature_set"], "backend": v["backend"],
             "test_WAPE": m.get("WAPE"), "test_MAE": m.get("MAE"), "test_RMSE": m.get("RMSE"),
             "test_MAPE": m.get("MAPE"), "vs_seasonal_naive_%": m.get("improvement_vs_seasonal_naive_%"),
+            "coverage_normal_%": m.get("coverage_normal_%"), "coverage_conformal_%": m.get("coverage_conformal_%"),
+            "volatile_skus": m.get("volatile_skus"),
             "data_end": v["data_end"], "registered_at": v["registered_at"], "note": v["note"],
         })
     return pd.DataFrame(rows)

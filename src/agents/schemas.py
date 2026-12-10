@@ -94,6 +94,8 @@ class FinalRecommendation(BaseModel):
     budget_ok: bool
     rounds_to_agree: int
     financials: dict[str, float]
+    memory: dict[str, Any] = {}       # similar past owner decisions and the preferences applied
+    grounding: dict[str, Any] = {}    # number check of the LLM summary
 
 
 class Approval(BaseModel):

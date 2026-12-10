@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from src import config
@@ -78,6 +79,31 @@ def tune(feature_set: str, backend: str, train: pd.DataFrame, valid: pd.DataFram
     return {**base, **study.best_params}
 
 
+def interval_and_volatility_metrics(model: ForecastModel, test: pd.DataFrame, pred) -> dict[str, Any]:
+    """Test-week checks for the uncertainty bands and the volatility flags.
+
+    Coverage = share of actual weekly sales inside the band (target 90%); width = mean band size.
+    Both bands use the same one-week-ahead errors, so they are directly comparable.
+    """
+    sku = test["sku"].astype(str)
+    std = sku.map(model.residual_std).fillna(model.global_std).values
+    actual, pred = test["units"].values, np.asarray(pred)
+    z = config.settings()["forecasting"]["interval_z"]
+    q = model.error_quantiles
+    bands = {"normal": (np.clip(pred - z * std, 0, None), pred + z * std),
+             "conformal": (np.clip(pred + q["lower"] * std, 0, None), np.clip(pred + q["upper"] * std, 0, None))}
+    out: dict[str, Any] = {}
+    for name, (lo, hi) in bands.items():
+        out[f"coverage_{name}_%"] = round(float(np.mean((actual >= lo) & (actual <= hi)) * 100), 1)
+        out[f"width_{name}"] = round(float(np.mean(hi - lo)), 1)
+    vol = {k for k, v in model.volatility.items() if v["volatile"]}
+    mask = sku.isin(vol).values
+    out["volatile_skus"] = len(vol)
+    for name, m in (("volatile", mask), ("stable", ~mask)):
+        out[f"WAPE_{name}"] = (round(forecast_metrics(actual[m], pred[m])["WAPE"], 1) if m.any() else None)
+    return out
+
+
 def train_model(panel: pd.DataFrame, feature_set: str = "v2_enhanced",
                 n_trials: int | None = None, backend: str | None = None) -> TrainResult:
     """Full training protocol; logs the run to MLflow."""
@@ -90,7 +116,7 @@ def train_model(panel: pd.DataFrame, feature_set: str = "v2_enhanced",
         params = tune(feature_set, backend, train, valid, n_trials, skus)
 
         model = ForecastModel(feature_set, backend, params, skus).fit(train, valid)
-        model.set_residuals(valid)
+        model.set_residuals(valid, history=train)
         test_pred = model.predict(test)
 
         base = baseline_predictions(test)
@@ -103,6 +129,7 @@ def train_model(panel: pd.DataFrame, feature_set: str = "v2_enhanced",
         }
         model.metrics["improvement_vs_seasonal_naive_%"] = round(
             (1 - model.metrics["WAPE"] / model.metrics["seasonal_naive_WAPE"]) * 100, 1)
+        model.metrics.update(interval_and_volatility_metrics(model, test, test_pred))
 
         test_frame = test[["sku", "week", "units"]].assign(
             sku=test["sku"].astype(str), prediction=test_pred, **{c: base[c] for c in base.columns})

@@ -73,6 +73,8 @@ class ForecastModel:
     best_iteration: int | None = None
     residual_std: dict[str, float] = field(default_factory=dict)
     global_std: float = 0.0
+    error_quantiles: dict[str, float] = field(default_factory=dict)  # scaled-error quantiles (conformal)
+    volatility: dict[str, dict] = field(default_factory=dict)        # sku -> WAPE, CV, volatile flag
     metrics: dict[str, Any] = field(default_factory=dict)
     version: int | None = None
     trained_at: str = ""
@@ -108,12 +110,66 @@ class ForecastModel:
         self.data_end = str(pd.Timestamp(data["week"].max()).date())
         return self
 
-    def set_residuals(self, valid: pd.DataFrame) -> None:
-        """Per-product error spread on validation weeks, for prediction intervals."""
-        resid = valid["units"] - self.predict(valid)
-        std = resid.groupby(valid["sku"].astype(str), observed=True).std().fillna(resid.std())
+    def set_residuals(self, valid: pd.DataFrame, history: pd.DataFrame | None = None) -> None:
+        """Learn the forecast error from validation weeks (never seen in training).
+
+        - residual_std: per-product error spread (the original symmetric intervals).
+        - error_quantiles: quantiles of the error divided by its product's spread, pooled over
+          products (split-conformal calibration). Bands can be asymmetric: wider above the
+          forecast than below for products that sometimes spike.
+        - volatility: per-product validation WAPE and demand CV; products far above the average
+          error, or with very erratic demand, are flagged (thresholds as in Reyes & Rosati, 2025).
+        """
+        cfg = config.settings()["improvements"]
+        pred = self.predict(valid)
+        resid = valid["units"] - pred
+        sku = valid["sku"].astype(str)
+        std = resid.groupby(sku, observed=True).std().fillna(resid.std())
         self.residual_std = {k: float(v) for k, v in std.items()}
         self.global_std = float(resid.std())
+
+        scaled = resid / sku.map(self.residual_std).clip(lower=1e-6).values
+        lo, hi = cfg["conformal"]["band"]
+        qs = {"lower": lo, "upper": hi, "service": cfg["conformal"]["service_quantile"],
+              "volatile_service": cfg["conformal"]["volatile_service_quantile"]}
+        self.error_quantiles = {k: float(np.quantile(scaled, q)) for k, q in qs.items()}
+
+        units = (pd.concat([history, valid]) if history is not None else valid)
+        cv = units.groupby(units["sku"].astype(str), observed=True)["units"].agg(lambda u: u.std() / max(u.mean(), 1e-9))
+        frame = pd.DataFrame({"abs_err": resid.abs().values, "units": valid["units"].values, "sku": sku.values})
+        per = frame.groupby("sku")[["abs_err", "units"]].sum()
+        wape = per["abs_err"] / per["units"].clip(lower=1e-9) * 100
+        limit = cfg["volatility"]["error_multiple"] * float(wape.mean())
+        self.volatility = {
+            k: {"wape": round(float(wape[k]), 1), "cv": round(float(cv.get(k, 0.0)), 2),
+                "volatile": bool(wape[k] > limit or cv.get(k, 0.0) > cfg["volatility"]["cv_threshold"])}
+            for k in wape.index}
+
+    def uses_conformal(self) -> bool:
+        return bool(getattr(self, "error_quantiles", None)) and config.settings()["improvements"]["conformal_intervals"]
+
+    def is_volatile(self, sku: str) -> bool:
+        flags = config.settings()["improvements"]["volatility_flags"]
+        return bool(flags and (getattr(self, "volatility", None) or {}).get(sku, {}).get("volatile", False))
+
+    def safety_factor(self, sku: str) -> float:
+        """Multiplier on the forecast error spread used for safety stock.
+
+        Original: the fixed z of the Inventory agent. Improved: the learned error quantile
+        (higher for volatile products), so safety stock reflects how this model actually errs.
+        """
+        if not self.uses_conformal():
+            return float(config.settings()["agents"]["inventory"]["service_z"])
+        q = self.error_quantiles
+        return float(q["volatile_service"] if self.is_volatile(sku) else q["service"])
+
+    def band(self, value: float, std: float) -> tuple[float, float]:
+        """Lower/upper bound of the forecast band for one forecast."""
+        if self.uses_conformal():
+            q = self.error_quantiles
+            return max(value + q["lower"] * std, 0.0), max(value + q["upper"] * std, 0.0)
+        z = config.settings()["forecasting"]["interval_z"]
+        return max(value - z * std, 0.0), value + z * std
 
     # ---------------------------------------------------------------- predict
     def predict(self, feats: pd.DataFrame) -> np.ndarray:
@@ -124,9 +180,9 @@ class ForecastModel:
 
         Each predicted week is fed back as history for the next (recursive
         forecasting), because lag features need last week's demand.
-        Intervals widen with sqrt(step), as errors compound over the horizon.
+        Intervals widen with sqrt(step), as errors compound over the horizon. Each row also
+        carries the product's safety factor and volatility flag for the Inventory agent.
         """
-        z = config.settings()["forecasting"]["interval_z"]
         cols = ["sku", "week", "units", "price"]
         start = history["week"].max() - pd.Timedelta(weeks=60)  # enough for lag_52 + rolling
         panel = history.loc[history["sku"].isin(self.skus) & (history["week"] > start), cols].copy()
@@ -145,9 +201,10 @@ class ForecastModel:
             panel.loc[panel["week"] == week, "units"] = panel.loc[panel["week"] == week, "sku"].map(pred).values
             for sku, value in pred.items():
                 std = self.residual_std.get(sku, self.global_std) * np.sqrt(step)
+                lower, upper = self.band(float(value), float(std))
                 rows.append({"sku": sku, "week": week, "step": step, "forecast": float(value),
-                             "std": float(std), "lower": float(max(value - z * std, 0)),
-                             "upper": float(value + z * std)})
+                             "std": float(std), "lower": float(lower), "upper": float(upper),
+                             "safety_factor": self.safety_factor(sku), "volatile": self.is_volatile(sku)})
         return pd.DataFrame(rows)
 
     # ------------------------------------------------------------------- io

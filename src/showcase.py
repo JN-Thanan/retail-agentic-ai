@@ -661,7 +661,10 @@ def evaluation_metrics(scenarios: dict | str | None = "offline", train_result=No
             tile("🤖", f"{s['llm_api_calls']} / {s['llm_fallbacks']}", "LLM calls / fallbacks", "#475569"),
             tile("🔒", consistent, "repeat run, same input", "#2e9e5b" if s.get("consistent_rerun") else "#475569"),
             tile("🧑‍💼", fmt(s["human_approval_rate_pct"], 0, "%"), "plans through human approval", "#7c3aed"),
-        ])
+        ] + ([tile("🎯", fmt(s["mean_optimality_gap_pct"], 2, "%"), "gap to best stock plan", "#0f766e")]
+             if s.get("mean_optimality_gap_pct") is not None else [])
+          + ([tile("🔎", fmt(s["summaries_grounded_pct"], 0, "%"), "summaries pass the number check", "#1f6fbf")]
+             if s.get("summaries_grounded_pct") is not None else []))
         top = float(max(t["total_cost_gbp"].max(), t["budget_gbp"].max()))
         rows = "".join(
             f'<tr><td><b>{r["scenario"]}</b></td><td>{r["goal"]}</td><td class="n">{r["horizon"]} wk</td>'
@@ -709,3 +712,123 @@ def evaluation_metrics(scenarios: dict | str | None = "offline", train_result=No
 <div class="ev"><div class="ev-head"><h2>📊 Evaluation metrics</h2>
   <p>Forecast accuracy on untouched test weeks and end-to-end agent scenarios · read from the model registry and the evaluation run</p></div>
   <div class="ev-body">{''.join(sections)}</div></div>""")
+
+
+def compare_evaluation(comparison: dict | None = None, with_memory: bool = True) -> HTML:
+    """Before/after view of the research improvements (see src.evaluation.run_comparison).
+
+    comparison: the dict returned by run_comparison(ctx); None runs it now with the offline LLM
+                (no API calls; about twice the time of one scenario evaluation, more with memory).
+    """
+    if comparison is None:
+        from src.context import AppContext
+        from src.evaluation import run_comparison
+        from src.forecasting import registry
+        from src.llm import LLMClient
+        comparison = run_comparison(AppContext(DataStore.load(), registry.load(),
+                                               LLMClient("offline", use_cache=False)), with_memory=with_memory)
+    b, a = comparison["before"]["summary"], comparison["after"]["summary"]
+    mb, ma = comparison.get("memory_before"), comparison.get("memory_after")
+    fc = comparison.get("forecast") or {}
+
+    def num(v, digits=1, suffix=""):
+        if v is None:
+            return "—"
+        if isinstance(v, bool):
+            return "✔ yes" if v else "✖ no"
+        return f"{v:,.{digits}f}{suffix}"
+
+    def change(before, after, better):
+        if before is None or after is None or isinstance(before, bool):
+            return '<span class="cmp-same">—</span>'
+        d = after - before
+        if abs(d) < 1e-9:
+            return '<span class="cmp-same">no change</span>'
+        good = (d > 0) == (better == "up") if better in ("up", "down") else None
+        cls = "cmp-good" if good else "cmp-bad" if good is False else "cmp-same"
+        arrow = "▲" if d > 0 else "▼"
+        return f'<span class="{cls}">{arrow} {abs(d):,.2f}</span>'
+
+    rows = [  # (icon, metric, before, after, digits, suffix, better, improvement)
+        ("✅", "Plans within budget", b["plans_within_budget"], a["plans_within_budget"], 0, f"/{b['scenarios']}", "up", "—"),
+        ("🚫", "Silent budget violations", b["budget_violations"], a["budget_violations"], 0, "", "down", "—"),
+        ("⚠️", "Over budget, escalated", b["over_budget_escalated"], a["over_budget_escalated"], 0, "", "neutral", "—"),
+        ("🔁", "Mean negotiation rounds", b["mean_rounds"], a["mean_rounds"], 2, "", "down", "—"),
+        ("📦", "Mean service level", b["mean_service_level_pct"], a["mean_service_level_pct"], 1, "%", "up",
+         "Conformal safety stock + volatility flags"),
+        ("💷", "Mean plan cost", b.get("mean_cost_gbp"), a.get("mean_cost_gbp"), 0, "", "neutral",
+         "Safety stock follows the model's real errors"),
+        ("📈", "Mean net contribution", b.get("mean_net_contribution_gbp"), a.get("mean_net_contribution_gbp"), 0, "", "up", "—"),
+        ("🎯", "Optimality gap (stock plan)", b.get("mean_optimality_gap_pct"), a.get("mean_optimality_gap_pct"), 2, "%", "down",
+         "Benchmark: MILP best allocation"),
+        ("🔎", "Summaries passing number check", b.get("summaries_grounded_pct"), a.get("summaries_grounded_pct"), 1, "%", "up",
+         "Grounding check"),
+        ("🧠", "First plan accepted (repeat requests)", mb and mb["first_plan_acceptance_pass2_pct"],
+         ma and ma["first_plan_acceptance_pass2_pct"], 1, "%", "up", "Decision memory"),
+        ("✍️", "Owner revisions needed (repeat requests)", mb and mb["revisions_needed_pass2"],
+         ma and ma["revisions_needed_pass2"], 0, "", "down", "Decision memory"),
+        ("⏱️", "Mean time per plan", b["mean_seconds"], a["mean_seconds"], 2, " s", "down", "—"),
+        ("🔒", "Same plan on repeat run", b["consistent_rerun"], a["consistent_rerun"], 0, "", "neutral", "—"),
+    ]
+    body = "".join(
+        f'<tr><td>{icon} {label}</td><td class="n">{num(bv, d, suf)}</td><td class="n"><b>{num(av, d, suf)}</b></td>'
+        f'<td class="n">{change(bv, av, better)}</td><td class="src">{source}</td></tr>'
+        for icon, label, bv, av, d, suf, better, source in rows)
+
+    if fc.get("available"):
+        target = 90.0
+        fc_html = f"""
+  <h3>📈 Forecast uncertainty <small>production model v{fc['model_version']} · test weeks</small></h3>
+  <div class="cmp-tiles">
+    <div class="cmp-tile"><span>90% band coverage (target 90%)</span>
+      <b>{num(fc['coverage_normal_%'], 1, '%')} → {num(fc['coverage_conformal_%'], 1, '%')}</b>
+      <em>{'closer to target' if abs(fc['coverage_conformal_%'] - target) < abs(fc['coverage_normal_%'] - target) else 'not closer to target'}</em></div>
+    <div class="cmp-tile"><span>Mean band width (units)</span>
+      <b>{num(fc['width_normal'])} → {num(fc['width_conformal'])}</b><em>symmetric z → learned error quantiles</em></div>
+    <div class="cmp-tile"><span>Volatile products flagged</span><b>{fc['volatile_skus']}</b>
+      <em>WAPE {num(fc['WAPE_volatile'], 1, '%')} vs {num(fc['WAPE_stable'], 1, '%')} for the rest</em></div>
+  </div>"""
+    else:
+        fc_html = ('<div class="cmp-note">Forecast band metrics appear after retraining once '
+                   '(02_forecasting.ipynb) with the updated code.</div>')
+
+    mem_html = ""
+    if mb and ma:
+        t_b = mb["table"][mb["table"]["pass"] == 2].set_index("scenario")
+        t_a = ma["table"][ma["table"]["pass"] == 2].set_index("scenario")
+        cells = "".join(
+            f'<tr><td><b>{sid}</b></td><td class="c">{"✔" if t_b.loc[sid, "accepted_first_time"] else "✖"}</td>'
+            f'<td class="c">{"✔" if t_a.loc[sid, "accepted_first_time"] else "✖"}</td>'
+            f'<td>{t_a.loc[sid, "memory_applied"]}</td><td>{t_a.loc[sid, "owner_feedback"]}</td></tr>'
+            for sid in t_a.index)
+        mem_html = f"""
+  <h3>🧠 Decision memory replay <small>simulated owner · pass 1 teaches, pass 2 repeats the requests</small></h3>
+  <table><tr><th>Scenario</th><th>Accepted first time (before)</th><th>Accepted first time (after)</th>
+    <th>Preference applied</th><th>Owner feedback still needed (after)</th></tr>{cells}</table>"""
+
+    return HTML(f"""
+<style>
+  .cmp {{font-family:Inter,Segoe UI,Roboto,Arial,sans-serif;max-width:1100px;border-radius:18px;overflow:hidden;
+        box-shadow:0 10px 30px rgba(20,30,60,.18);background:#fff;color:#1f2933;margin:8px 0}}
+  .cmp-head {{background:linear-gradient(120deg,#0f2b5b,#2e9e5b);color:#fff;padding:20px 26px}}
+  .cmp-head h2 {{margin:0;font-size:22px;color:#fff}} .cmp-head p {{margin:6px 0 0;opacity:.85;font-size:13px;color:#fff}}
+  .cmp-body {{padding:6px 24px 22px}}
+  .cmp h3 {{margin:20px 0 12px;font-size:18px;color:#0f2b5b}} .cmp h3 small {{font-weight:400;color:#5f6b7a;font-size:12.5px;margin-left:8px}}
+  .cmp table {{border-collapse:collapse;width:100%;font-size:13.5px}}
+  .cmp th {{text-align:left;padding:9px 12px;background:#f3f6fb;color:#5f6b7a;font-size:11px;text-transform:uppercase;letter-spacing:.8px}}
+  .cmp td {{padding:8px 12px;border-bottom:1px solid #eef1f5;background:#fff;color:#1f2933}}
+  .cmp td.n {{text-align:right;font-family:JetBrains Mono,Consolas,monospace;font-size:12.5px;white-space:nowrap}}
+  .cmp td.c {{text-align:center;font-weight:700}} .cmp td.src {{color:#5f6b7a;font-size:12px}}
+  .cmp-good {{color:#1d7a45;font-weight:700}} .cmp-bad {{color:#c0392b;font-weight:700}} .cmp-same {{color:#7b8794}}
+  .cmp-tiles {{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}}
+  .cmp-tile {{border-radius:14px;padding:14px 16px;background:#f2f7fd;border:1px solid #d6e4f5}}
+  .cmp-tile span {{display:block;font-size:12px;color:#5f6b7a}} .cmp-tile b {{display:block;font-size:20px;margin:4px 0;color:#1f6fbf}}
+  .cmp-tile em {{font-style:normal;font-size:12px;color:#5f6b7a}}
+  .cmp-note {{margin:14px 0;padding:12px 16px;border-radius:12px;background:#fff7e6;color:#8a5300}}
+</style>
+<div class="cmp"><div class="cmp-head"><h2>🔬 Before vs after: research-driven improvements</h2>
+  <p>Same data, same model, same 10 requests · improvements off (before) vs on (after) · run took {comparison.get('seconds', '?')} s</p></div>
+  <div class="cmp-body">{fc_html}
+  <h3>🤝 Agent system <small>green = better, red = worse, grey = trade-off</small></h3>
+  <table><tr><th>Metric</th><th>Before</th><th>After</th><th>Change</th><th>Driven by</th></tr>{body}</table>
+  {mem_html}</div></div>""")

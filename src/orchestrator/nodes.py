@@ -16,8 +16,10 @@ import pandas as pd
 
 from src import config
 from src.agents.base import TurnContext
+from src.agents import grounding
 from src.agents.schemas import AgentMessage, Approval, FinalRecommendation, ParsedGoal, UserRequest
 from src.agents.tools import ToolSession
+from src.memory import DecisionMemory, preferences_from_feedback, state_vector
 from src.utils import append_jsonl
 
 INTENT_KEYWORDS = {
@@ -77,6 +79,33 @@ class PlanningNodes:
                            directives=state.get("directives") or {},
                            proposals={k: v for k, v in (state.get("proposals") or {}).items() if k != agent})
 
+    def _improved(self, name: str) -> bool:
+        return bool(config.settings()["improvements"][name])
+
+    def _capacity_hours(self) -> float:
+        staff = self.ctx.store["staff"]
+        return float(staff.loc[staff["available"], "max_hours"].sum())
+
+    def _suggested_budget(self, horizon: int) -> float:
+        """Reference budget for the memory's state vector (cached per horizon)."""
+        cache = self.ctx.tools.__dict__.setdefault("_budget_cache", {})
+        if horizon not in cache:
+            fc = self.ctx.tools.demand_forecast(horizon)
+            cache[horizon] = self.ctx.tools.suggest_budget(fc, horizon)
+        return cache[horizon]
+
+    def _recall(self, request: dict, parsed: ParsedGoal) -> tuple[dict, dict, dict]:
+        """Decision memory: similar past owner decisions -> preferences for the first plan."""
+        vector = state_vector(request, parsed.intents, self._suggested_budget(request["horizon_weeks"]),
+                              self._capacity_hours())
+        found = DecisionMemory().learned_preferences(vector, parsed.intents, bool(request["max_staff_hours"]))
+        directives: dict[str, Any] = {}
+        if found["applied"].get("no_promotions"):
+            directives["sales"] = {"max_promotions": 0}
+        if found["applied"].get("staff_ratio"):
+            request["max_staff_hours"] = round(found["applied"]["staff_ratio"] * self._capacity_hours())
+        return {"vector": vector, **found}, directives, request
+
     def _run_agent(self, state: dict, name: str) -> tuple[dict, float]:
         start = time.perf_counter()
         proposal = self.ctx.agents[name].run(self._turn(state, name)).model_dump(mode="json")
@@ -101,14 +130,27 @@ class PlanningNodes:
         fallback = keyword_parse(text)
         parsed = self.ctx.llm.structured("orchestrator-parse", ParsedGoal, ORCHESTRATOR_PROMPT,
                                          f"Owner text: {text}", fallback)
+        memory, directives, messages = {}, {}, []
+        if self._improved("decision_memory"):
+            recall = config.settings()["improvements"]["memory"].get("recall", True)
+            if approval.get("decision") == "revise" or not recall:  # explicit feedback wins over memory
+                memory = {"vector": state_vector(request, parsed.intents,
+                                                 self._suggested_budget(request["horizon_weeks"]),
+                                                 self._capacity_hours()), "cases": [], "applied": {}, "notes": []}
+            else:
+                memory, directives, request = self._recall(request, parsed)
+            if memory["notes"]:
+                messages.append(_msg(0, "orchestrator", "decision",
+                                     f"Memory: {len(memory['cases'])} similar past decision(s). Applying the owner's "
+                                     f"earlier preferences: {'; '.join(memory['notes'])}."))
         content = (f"Goal received: '{text}'. Intents: {', '.join(parsed.intents) or 'routine planning'}. "
                    f"Horizon {request['horizon_weeks']} week(s), budget £{request['budget_gbp']:,.0f}"
                    + (f", max {request['max_staff_hours']:.0f} staff hours/week" if request["max_staff_hours"] else "")
                    + ". Asking the ML model for a demand forecast, then the agents for proposals.")
         return {"request": request, "parsed": parsed.model_dump(), "iteration": state.get("iteration", 0) + 1,
-                "round": 1, "caps": {}, "directives": {},
+                "round": 1, "caps": {}, "directives": directives, "memory": memory,
                 "demand_adjustments": {}, "approval": {}, "status": "planning",
-                "messages": [_msg(0, "orchestrator", "decision", content)],
+                "messages": [_msg(0, "orchestrator", "decision", content)] + messages,
                 "timings": {"orchestrator": round(time.perf_counter() - start, 3)}}
 
     # ------------------------------------------------------------ ML forecast
@@ -258,13 +300,26 @@ class PlanningNodes:
             "sentences: what to do, what it costs, what it earns, and any issue they must decide. Use only "
             "the numbers in the facts.",
             f"Facts (JSON): {json.dumps(facts, default=str)}", fallback)
+        checked = {}
+        if self._improved("grounding_check"):
+            checked = grounding.check(summary, {**facts, "planning_week": state["forecast_meta"]["planning_week"],
+                                                "horizon_weeks": req["horizon_weeks"]})
+            checked["replaced"] = not checked["grounded"]
+            if checked["replaced"]:  # never show the owner a number that is not in the plan
+                summary = fallback
+        memory = state.get("memory") or {}
+        evidence = collect("evidence")
+        if memory.get("notes"):
+            evidence.insert(0, "Learned from similar past decisions: " + "; ".join(memory["notes"]) + ".")
         rec = FinalRecommendation(
             request_id=req["request_id"], planning_week=state["forecast_meta"]["planning_week"],
             horizon_weeks=req["horizon_weeks"], model_version=state["forecast_meta"]["model_version"],
-            summary=summary, actions=actions, evidence=collect("evidence"), risks=collect("risks"),
+            summary=summary, actions=actions, evidence=evidence, risks=collect("risks"),
             assumptions=collect("assumptions"), escalations=dec["escalations"],
             total_cost_gbp=fin["total_spend_gbp"], budget_gbp=req["budget_gbp"],
-            budget_ok=fin["within_budget"], rounds_to_agree=dec["round"], financials=financials)
+            budget_ok=fin["within_budget"], rounds_to_agree=dec["round"], financials=financials,
+            memory={k: memory.get(k) for k in ("cases", "applied", "notes")} if memory else {},
+            grounding=checked)
         return {"recommendation": rec.model_dump(), "status": "awaiting_approval",
                 "messages": [_msg(dec["round"], "orchestrator", "decision",
                                   "Final recommendation sent to the shop owner for approval.", receiver="owner")],
@@ -277,7 +332,21 @@ class PlanningNodes:
 
         answer = interrupt({"recommendation": state["recommendation"],
                             "question": "Approve, reject or revise this plan?"})
+        return self.apply_approval(state, answer)
+
+    def apply_approval(self, state: dict, answer: dict) -> dict:
+        """Validate the owner's answer and remember it (decision memory)."""
         approval = Approval.model_validate(answer).model_dump()
+        memory = state.get("memory") or {}
+        if self._improved("decision_memory") and memory.get("vector"):
+            DecisionMemory().add({
+                "logged_at": pd.Timestamp.now(tz="UTC").isoformat(),
+                "request_id": state["recommendation"]["request_id"], "goal": state["request"]["goal"],
+                "vector": memory["vector"], "decision": approval["decision"], "feedback": approval["feedback"],
+                "preferences": preferences_from_feedback(approval["feedback"], approval["max_staff_hours"],
+                                                         self._capacity_hours()),
+                "promotions": sum(a["type"] == "promotion" for a in state["recommendation"]["actions"]),
+                "total_cost_gbp": state["recommendation"]["total_cost_gbp"]})
         return {"approval": approval,
                 "messages": [_msg(state.get("round", 1), "orchestrator", "decision",
                                   f"Owner decision: {approval['decision']}"

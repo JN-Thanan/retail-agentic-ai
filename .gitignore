@@ -41,3 +41,11 @@ models/*
 mlruns/
 !**/.gitkeep
 .ipynb_checkpoints/
+
+# project
+data/raw/*
+data/processed/*
+models/*
+mlruns/
+!**/.gitkeep
+.ipynb_checkpoints/

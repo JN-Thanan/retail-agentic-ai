@@ -19,6 +19,13 @@ from src.data.store import DataStore
 from src.forecasting.model import ForecastModel
 
 
+def safety_factor(rows: pd.DataFrame, default: float) -> float:
+    """The product's safety factor from its forecast rows (falls back to the fixed z)."""
+    if "safety_factor" in rows and len(rows) and pd.notna(rows["safety_factor"].iat[0]):
+        return float(rows["safety_factor"].iat[0])
+    return float(default)
+
+
 class RetailTools:
     def __init__(self, store: DataStore, model: ForecastModel | None):
         self.store = store
@@ -103,11 +110,11 @@ class RetailTools:
         need_weeks = horizon_weeks + cfg["orchestrator"]["forecast_buffer_weeks"]
         if forecast["step"].max() < need_weeks:  # lead times need weeks beyond the horizon
             forecast = self.demand_forecast(need_weeks)
-        z = cfg["inventory"]["service_z"]
         purchases, fees = 0.0, {}
         for item in self.stock_levels().itertuples():
             lead_weeks = math.ceil(item.lead_time_days / 7)
             f = forecast[(forecast["sku"] == item.sku) & (forecast["step"] <= horizon_weeks + lead_weeks)]
+            z = safety_factor(f, cfg["inventory"]["service_z"])
             need = f["forecast"].sum() + z * math.sqrt((f["std"] ** 2).sum()) - (item.on_hand + item.on_order)
             if need > 0:
                 purchases += math.ceil(need / item.case_pack) * item.case_pack * item.unit_cost
